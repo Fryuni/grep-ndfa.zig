@@ -10,20 +10,20 @@ fn matchPattern(input_line: []const u8, pattern: []const u8) bool {
 }
 
 pub fn main() !void {
-    var buffer: [1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buffer);
-    const allocator = fba.allocator();
+    var args: [3][:0]const u8 = undefined;
+    var argsI = std.process.args();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    for (0..args.len) |i| {
+        args[i] = argsI.next() orelse {
+            std.debug.print("Expected at least three arguments\n", .{});
+            std.process.exit(1);
+        };
+    }
 
-    if (args.len < 3 or !std.mem.eql(u8, args[1], "-E")) {
+    if (!std.mem.eql(u8, args[1], "-E")) {
         std.debug.print("Expected first argument to be '-E'\n", .{});
         std.process.exit(1);
     }
-
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-    std.debug.print("Logs from your program will appear here!\n", .{});
 
     var input_buffer: [1024]u8 = undefined;
     const input_len = try stdin.read(&input_buffer);
