@@ -1,13 +1,8 @@
 const std = @import("std");
-var stdin = std.fs.File.stdin().readerStreaming(&.{});
+const Pattern = @import("./pattern.zig");
 
-fn matchPattern(input_line: []const u8, pattern: []const u8) bool {
-    if (pattern.len == 1) {
-        return std.mem.indexOf(u8, input_line, pattern) != null;
-    } else {
-        @panic("Unhandled pattern");
-    }
-}
+const stdin = std.fs.File.stdin();
+const stdout = std.fs.File.stdout();
 
 pub fn main() !void {
     var args: [3][:0]const u8 = undefined;
@@ -25,14 +20,50 @@ pub fn main() !void {
         std.process.exit(1);
     }
 
-    var input_buffer: [1024]u8 = undefined;
-    const input_len = try stdin.read(&input_buffer);
-    const input_slice = input_buffer[0..input_len];
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer std.debug.print("Memory utilization: {}", .{gpa.deinit()});
+    const alloc = gpa.allocator();
 
-    const pattern = args[2];
-    if (matchPattern(input_slice, pattern)) {
-        std.process.exit(0);
-    } else {
+    var pattern = Pattern.parse(alloc, args[2]) catch |err| {
+        std.debug.print("Failed to parse pattern: {any}\n", .{err});
+        std.process.exit(1);
+    };
+    defer pattern.deinit(alloc);
+
+    var input_buffer: [1024]u8 = undefined;
+    var inputR = stdin.readerStreaming(&input_buffer);
+    const input = &inputR.interface;
+
+    var output_buffer: [1024]u8 = undefined;
+    var outW = stdout.writerStreaming(&output_buffer);
+    const out = &outW.interface;
+
+    var foundSomething = false;
+
+    while (true) {
+        const line = input.takeDelimiterExclusive('\n') catch |err| {
+            switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            }
+        };
+
+        if (pattern.matchStr(line)) {
+            foundSomething = true;
+            try out.writeAll(line);
+            try out.writeByte('\n');
+        }
+    }
+
+    try out.flush();
+
+    if (!foundSomething) {
         std.process.exit(1);
     }
+
+    std.process.exit(0);
+}
+
+test "all tests in MyModule" {
+    std.testing.refAllDeclsRecursive(Pattern);
 }
