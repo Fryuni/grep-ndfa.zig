@@ -11,6 +11,9 @@ pub const ENDING_ID: ID = 1;
 alloc: Alloc,
 statePairList: std.SegmentedList(Bounds, 8) = .{},
 states: std.SegmentedList(State, 0) = .{},
+group_counter: ID = 0,
+reference_counter: ID = 0,
+anchorEnd: bool = false,
 
 parsingMode: union(enum) {
     Normal,
@@ -20,12 +23,10 @@ parsingMode: union(enum) {
     },
 } = .Normal,
 
-anchorStart: bool = false,
-anchorEnd: bool = false,
-
 reader: std.io.Reader,
 
 const Bounds = struct {
+    group_id: ?ID = null,
     previous: ?*State = null,
     current: *State,
     end: *State,
@@ -50,6 +51,26 @@ const State = struct {
         try self.transitions.append(alloc, .{ .epsilon = target });
     }
 
+    fn newStartGroup(self: *State, alloc: Alloc, target: ID, group_id: ID) Alloc.Error!void {
+        var transition = try self.transitions.addOne(alloc);
+        transition.setStartGroup(target, group_id);
+    }
+
+    fn newEndGroup(self: *State, alloc: Alloc, target: ID, group_id: ID) Alloc.Error!void {
+        var transition = try self.transitions.addOne(alloc);
+        transition.setEndGroup(target, group_id);
+    }
+
+    fn newBackreference(self: *State, alloc: Alloc, options: @FieldType(Transition, "backreference")) Alloc.Error!void {
+        var transition = try self.transitions.addOne(alloc);
+        transition.setBackreference(options);
+    }
+
+    fn newAlways(self: *State, alloc: Alloc, target: ID) Alloc.Error!void {
+        var transition = try self.transitions.addOne(alloc);
+        transition.setAlways(target);
+    }
+
     fn newBytes(self: *State, alloc: Alloc, target: ID, bytes: []const u8) Alloc.Error!*Transition {
         var transition = try self.transitions.addOne(alloc);
         transition.set(target, bytes);
@@ -63,14 +84,48 @@ const State = struct {
     }
 };
 
+const Direction = enum { forward, backward };
+
 pub const Transition = union(enum) {
+    always: ID,
     singleByte: struct { byte: u8, target: ID },
     multiByte: struct { bytes: ByteMatchSet, target: ID },
+    startGroup: struct { target: ID, group_id: ID },
+    endGroup: struct { target: ID, group_id: ID },
+    backreference: struct {
+        target: ID,
+        group_id: ID,
+        reference: ID,
+    },
     epsilon: ID,
 
     fn newEpsilon(target: ID) Transition {
         var transition: Transition = undefined;
         transition.setEpsilon(target);
+        return transition;
+    }
+
+    fn newStartGroup(target: ID, group_id: ID) Transition {
+        var transition: Transition = undefined;
+        transition.setStartGroup(target, group_id);
+        return transition;
+    }
+
+    fn newEndGroup(target: ID, group_id: ID) Transition {
+        var transition: Transition = undefined;
+        transition.setEndGroup(target, group_id);
+        return transition;
+    }
+
+    fn newBackreference(options: @FieldType(Transition, "backreference")) Transition {
+        var transition: Transition = undefined;
+        transition.setBackreference(options);
+        return transition;
+    }
+
+    fn newAlways(target: ID) Transition {
+        var transition: Transition = undefined;
+        transition.setAlways(target);
         return transition;
     }
 
@@ -92,6 +147,22 @@ pub const Transition = union(enum) {
 
     fn setEpsilon(self: *Transition, target: ID) void {
         self.* = .{ .epsilon = target };
+    }
+
+    fn setStartGroup(self: *Transition, target: ID, group_id: ID) void {
+        self.* = .{ .startGroup = .{ .target = target, .group_id = group_id } };
+    }
+
+    fn setEndGroup(self: *Transition, target: ID, group_id: ID) void {
+        self.* = .{ .endGroup = .{ .target = target, .group_id = group_id } };
+    }
+
+    fn setBackreference(self: *Transition, options: @FieldType(Transition, "backreference")) void {
+        self.* = .{ .backreference = options };
+    }
+
+    fn setAlways(self: *Transition, target: ID) void {
+        self.* = .{ .always = target };
     }
 
     fn set(self: *Transition, target: ID, bytes: []const u8) void {
@@ -143,24 +214,33 @@ pub const Transition = union(enum) {
             .multiByte => |*t| {
                 t.bytes.toggleAll();
             },
+            .always => unreachable,
+            .startGroup => unreachable,
+            .endGroup => unreachable,
+            .backreference => unreachable,
             .epsilon => unreachable,
         }
     }
 };
 
-fn init(alloc: Alloc, patternStr: []const u8) !Parser {
-    var p = Parser{
-        .alloc = alloc,
-        .reader = std.io.Reader.fixed(patternStr),
-    };
-    try p.pushBounds();
-    return p;
-}
-
 pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var p = try Parser.init(arena.allocator(), patternStr);
+    var p = Parser{
+        .alloc = arena.allocator(),
+        .reader = std.io.Reader.fixed(patternStr),
+    };
+    _ = try p.pushBounds(.capture);
+
+    if ((p.reader.peekByte() catch ' ') != '^') {
+        // If the pattern is not anchored at the start, add a repeated match-all transition
+        // at the beginning to allow for any leading characters.
+        const state = p.states.uncheckedAt(@intCast(STARTING_ID));
+        // Link to itself to match any leading characters.
+        _ = try state.newAlways(p.alloc, STARTING_ID);
+    } else {
+        p.reader.toss(1);
+    }
 
     while (p.reader.bufferedLen() > 0) {
         try p.advanceByte();
@@ -170,20 +250,12 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
         return error.UnbalancedPattern;
     }
 
-    if (!p.anchorStart) {
-        // If the pattern is not anchored at the start, add a repeated match-all transition
-        // at the beginning to allow for any leading characters.
-        const state = p.states.uncheckedAt(@intCast(STARTING_ID));
-        // Link to itself to match any leading characters.
-        _ = try state.newRanges(p.alloc, STARTING_ID, &.{.{ .low = 0, .high = 255 }});
-    }
-
     if (!p.anchorEnd) {
         // If the pattern is not anchored at the end, add a repeated match-all transition
         // at the end to allow for any trailing characters.
         const state = p.states.uncheckedAt(@intCast(ENDING_ID));
         // Link to itself to match any trailing characters.
-        _ = try state.newRanges(p.alloc, ENDING_ID, &.{.{ .low = 0, .high = 255 }});
+        _ = try state.newAlways(p.alloc, ENDING_ID);
     }
 
     const finalBounds = try p.popBounds();
@@ -225,12 +297,7 @@ fn advanceByte(self: *Parser) !void {
 
     switch (byte) {
         '^' => {
-            if (self.statePairList.at(0).current.id == STARTING_ID) {
-                self.anchorStart = true;
-                return;
-            } else {
-                return error.MisplacedAnchor;
-            }
+            return error.MisplacedAnchor;
         },
         '$' => {
             if (self.reader.bufferedLen() == 0) {
@@ -260,7 +327,14 @@ fn advanceByte(self: *Parser) !void {
         '*' => try self.repeatZeroOrMore(),
         '+' => try self.repeatOneOrMore(),
         '?' => try self.repeatZeroOrOne(),
-        '(' => try self.pushBounds(),
+        '(' => {
+            if (std.mem.eql(u8, self.reader.peek(2) catch "", "?:")) {
+                self.reader.toss(2);
+                _ = try self.pushBounds(.no_capture);
+            } else {
+                _ = try self.pushBounds(.capture);
+            }
+        },
         ')' => {
             _ = try self.popBounds();
         },
@@ -273,12 +347,35 @@ fn advanceEscaped(self: *Parser) !void {
     const next_byte = self.reader.takeByte() catch return error.InvalidEscape;
     switch (next_byte) {
         'd' => try self.addMatchRanges(true, &.{.{ .low = '0', .high = '9' }}),
+        'D' => try self.addMatchRanges(false, &.{.{ .low = '0', .high = '9' }}),
         'w' => try self.addMatchRanges(true, &.{
             .{ .low = 'A', .high = 'Z' },
             .{ .low = 'a', .high = 'z' },
             .{ .low = '0', .high = '9' },
             .{ .low = '_', .high = '_' },
         }),
+        'W' => try self.addMatchRanges(true, &.{
+            .{ .low = 'A', .high = 'Z' },
+            .{ .low = 'a', .high = 'z' },
+            .{ .low = '0', .high = '9' },
+            .{ .low = '_', .high = '_' },
+        }),
+        's' => try self.addMatchBytes(true, &.{ ' ', '\t', '\n', '\r' }),
+        'S' => try self.addMatchBytes(false, &.{ ' ', '\t', '\n', '\r' }),
+        't' => try self.addMatchBytes(true, &.{'\t'}),
+        'n' => try self.addMatchBytes(true, &.{'\n'}),
+        'r' => try self.addMatchBytes(true, &.{'\r'}),
+        '1'...'9' => {
+            const bounds = self.currentBounds();
+            const state = try self.newState();
+            _ = try bounds.current.newBackreference(self.alloc, .{
+                .target = state.id,
+                .group_id = @intCast(next_byte - '0'),
+                .reference = self.reference_counter,
+            });
+            self.reference_counter += 1;
+            try self.advanceState(state);
+        },
         else => |byte| try self.addMatchBytes(true, &.{byte}),
     }
 }
@@ -393,19 +490,40 @@ fn advanceState(self: *Parser, state: *State) error{UnbalancedPattern}!void {
     bounds.current = state;
 }
 
-fn pushBounds(self: *Parser) !void {
-    try self.statePairList.append(self.alloc, .{
+fn pushBounds(self: *Parser, mode: enum { capture, no_capture }) !*Bounds {
+    const current = if (self.statePairList.count() == 0)
+        try self.newState()
+    else
+        self.currentBounds().current;
+
+    const bounds = try self.statePairList.addOne(self.alloc);
+    bounds.* = .{
         .previous = null,
-        .current = if (self.statePairList.count() == 0)
-            try self.newState()
-        else
-            self.currentBounds().current,
+        .current = current,
         .end = try self.newState(),
-    });
+    };
+
+    if (mode == .capture) {
+        const group_id = self.group_counter;
+        bounds.group_id = group_id;
+        self.group_counter += 1;
+
+        const groupStart = try self.newState();
+
+        try current.newStartGroup(self.alloc, groupStart.id, group_id);
+        bounds.current = groupStart;
+    }
+
+    return bounds;
 }
 
 fn popBounds(self: *Parser) !Bounds {
-    const bounds = self.statePairList.pop() orelse return error.UnbalancedPattern;
+    var bounds = self.statePairList.pop() orelse return error.UnbalancedPattern;
+    if (bounds.group_id) |group_id| {
+        const group_end = try self.newState();
+        try bounds.current.newEndGroup(self.alloc, group_end.id, group_id);
+        bounds.current = group_end;
+    }
     try bounds.current.newEpsilon(self.alloc, bounds.end.id);
     if (self.statePairList.count() > 0) {
         try self.advanceState(bounds.end);
@@ -440,11 +558,10 @@ test "empty pattern" {
     defer pattern.deinit(std.testing.allocator);
 
     const expectedState: []const []const Transition = &.{
-        &.{
-            Transition.newWithRange(0, 0, 255),
-            Transition.newEpsilon(1),
-        },
-        &.{Transition.newWithRange(1, 0, 255)},
+        &.{ Transition.newStartGroup(2, 0), Transition.newAlways(0) },
+        &.{Transition.newAlways(1)},
+        &.{Transition.newEndGroup(3, 0)},
+        &.{Transition.newEpsilon(1)},
     };
 
     try std.testing.expectEqualDeep(expectedState, pattern.states);
@@ -460,14 +577,11 @@ test "single byte pattern" {
     defer pattern.deinit(std.testing.allocator);
 
     const expectedState: []const []const Transition = &.{
-        &.{
-            Transition.newWithBytes(2, "a"),
-            Transition.newWithRange(0, 0, 255),
-        },
-        &.{Transition.newWithRange(1, 0, 255)},
-        &.{
-            Transition.newEpsilon(1),
-        },
+        &.{ Transition.newStartGroup(2, 0), Transition.newAlways(0) },
+        &.{Transition.newAlways(1)},
+        &.{Transition.newWithBytes(3, "a")},
+        &.{Transition.newEndGroup(4, 0)},
+        &.{Transition.newEpsilon(1)},
     };
 
     try std.testing.expectEqualDeep(expectedState, pattern.states);
@@ -478,11 +592,10 @@ test "digit pattern" {
     defer pattern.deinit(std.testing.allocator);
 
     const expectedState: []const []const Transition = &.{
-        &.{
-            Transition.newWithRange(2, '0', '9'),
-            Transition.newWithRange(0, 0, 255),
-        },
-        &.{Transition.newWithRange(1, 0, 255)},
+        &.{ Transition.newStartGroup(2, 0), Transition.newAlways(0) },
+        &.{Transition.newAlways(1)},
+        &.{Transition.newWithRange(3, '0', '9')},
+        &.{Transition.newEndGroup(4, 0)},
         &.{Transition.newEpsilon(1)},
     };
 
@@ -494,10 +607,10 @@ test "anchored digit pattern" {
     defer pattern.deinit(std.testing.allocator);
 
     const expectedState: []const []const Transition = &.{
-        &.{
-            Transition.newWithRange(2, '0', '9'),
-        },
+        &.{Transition.newStartGroup(2, 0)},
         &.{},
+        &.{Transition.newWithRange(3, '0', '9')},
+        &.{Transition.newEndGroup(4, 0)},
         &.{Transition.newEpsilon(1)},
     };
 
@@ -509,11 +622,29 @@ test "character group pattern" {
     defer pattern.deinit(std.testing.allocator);
 
     const expectedState: []const []const Transition = &.{
-        &.{
-            Transition.newWithBytes(2, "abc"),
-            Transition.newWithRange(0, 0, 255),
-        },
-        &.{Transition.newWithRange(1, 0, 255)},
+        &.{ Transition.newStartGroup(2, 0), Transition.newAlways(0) },
+        &.{Transition.newAlways(1)},
+        &.{Transition.newWithBytes(3, "abc")},
+        &.{Transition.newEndGroup(4, 0)},
+        &.{Transition.newEpsilon(1)},
+    };
+
+    try std.testing.expectEqualDeep(expectedState, pattern.states);
+}
+
+test "backreference" {
+    const pattern = try parsePattern(std.testing.allocator, "^(\\d)\\1$");
+    defer pattern.deinit(std.testing.allocator);
+
+    const expectedState: []const []const Transition = &.{
+        &.{Transition.newStartGroup(2, 0)},
+        &.{},
+        &.{Transition.newStartGroup(4, 1)},
+        &.{Transition.newBackreference(.{ .target = 7, .group_id = 1, .reference = 0 })},
+        &.{Transition.newWithRange(5, '0', '9')},
+        &.{Transition.newEndGroup(6, 1)},
+        &.{Transition.newEpsilon(3)},
+        &.{Transition.newEndGroup(8, 0)},
         &.{Transition.newEpsilon(1)},
     };
 

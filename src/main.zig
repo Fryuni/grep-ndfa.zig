@@ -48,7 +48,7 @@ pub fn main() !void {
             }
         };
 
-        if (pattern.matchStr(line)) {
+        if (pattern.testStr(line)) {
             foundSomething = true;
             try out.writeAll(line);
             try out.writeByte('\n');

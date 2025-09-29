@@ -3,4 +3,4 @@
 set -euo pipefail
 
 zig build
-zig build test
+./zig-out/bin/test
