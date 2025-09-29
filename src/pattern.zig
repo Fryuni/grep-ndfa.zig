@@ -139,3 +139,18 @@ test "digit pattern matches any digit" {
     try std.testing.expect(!pattern.matchStr("x"));
     try std.testing.expect(!pattern.matchStr("xx"));
 }
+
+test "word pattern matches any word character" {
+    const pattern = try parse(std.testing.allocator, "\\w");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("a"));
+    try std.testing.expect(pattern.matchStr("Z"));
+    try std.testing.expect(pattern.matchStr("0"));
+    try std.testing.expect(pattern.matchStr("_"));
+    try std.testing.expect(pattern.matchStr("xA0_"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr(" "));
+    try std.testing.expect(!pattern.matchStr("-"));
+    try std.testing.expect(!pattern.matchStr("!"));
+}

@@ -23,6 +23,11 @@ const Bounds = struct {
     end: *State,
 };
 
+const Range = struct {
+    low: u8,
+    high: u8,
+};
+
 const State = struct {
     id: ID,
     transitions: std.ArrayList(Transition) = .empty,
@@ -40,9 +45,9 @@ const State = struct {
         transition.set(target, bytes);
     }
 
-    fn newRange(self: *State, alloc: Alloc, target: ID, low: u8, high: u8) Alloc.Error!void {
+    fn newRanges(self: *State, alloc: Alloc, target: ID, range: []const Range) Alloc.Error!void {
         var transition = try self.transitions.addOne(alloc);
-        transition.setRange(target, low, high);
+        transition.setRanges(target, range);
     }
 };
 
@@ -63,10 +68,14 @@ pub const Transition = union(enum) {
         return transition;
     }
 
-    fn newWithRange(target: ID, low: u8, high: u8) Transition {
+    fn newWithRanges(target: ID, ranges: []const Range) Transition {
         var transition: Transition = undefined;
-        transition.setRange(target, low, high);
+        transition.setRanges(target, ranges);
         return transition;
+    }
+
+    fn newWithRange(target: ID, low: u8, high: u8) Transition {
+        return Transition.newWithRanges(target, &.{.{ .low = low, .high = high }});
     }
 
     fn setEpsilon(self: *Transition, target: ID) void {
@@ -87,19 +96,22 @@ pub const Transition = union(enum) {
         }
     }
 
-    fn setRange(self: *Transition, target: ID, low: u8, high: u8) void {
-        std.debug.assert(low <= high);
-        if (low == high) {
+    fn setRanges(self: *Transition, target: ID, ranges: []const Range) void {
+        if (ranges.len == 0 and ranges[0].low == ranges[0].high) {
+            const low = ranges[0].low;
             self.* = .{ .singleByte = .{ .byte = low, .target = target } };
             return;
         }
 
         var bitSet = std.bit_set.ArrayBitSet(usize, 256).initEmpty();
 
-        bitSet.setRangeValue(.{
-            .start = @intCast(low),
-            .end = @as(usize, @intCast(high)) + 1,
-        }, true);
+        for (ranges) |r| {
+            std.debug.assert(r.low <= r.high);
+            bitSet.setRangeValue(.{
+                .start = @intCast(r.low),
+                .end = @as(usize, @intCast(r.high)) + 1,
+            }, true);
+        }
 
         self.* = .{ .multiByte = .{ .bytes = bitSet, .target = target } };
     }
@@ -128,7 +140,7 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
         // at the beginning to allow for any leading characters.
         const state = p.states.uncheckedAt(@intCast(STARTING_ID));
         // Link to itself to match any leading characters.
-        try state.newRange(p.alloc, STARTING_ID, 0, 255);
+        try state.newRanges(p.alloc, STARTING_ID, &.{.{ .low = 0, .high = 255 }});
     }
 
     if (!p.anchorEnd) {
@@ -136,7 +148,7 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
         // at the end to allow for any trailing characters.
         const state = p.states.uncheckedAt(@intCast(ENDING_ID));
         // Link to itself to match any trailing characters.
-        try state.newRange(p.alloc, ENDING_ID, 0, 255);
+        try state.newRanges(p.alloc, ENDING_ID, &.{.{ .low = 0, .high = 255 }});
     }
 
     if (p.statePairList.count() != 1) {
@@ -189,15 +201,21 @@ fn advanceByte(self: *Parser) !void {
 fn advanceEscaped(self: *Parser) !void {
     const next_byte = self.reader.takeByte() catch return error.InvalidEscape;
     switch (next_byte) {
-        'd' => try self.addMatchRange('0', '9'),
+        'd' => try self.addMatchRanges(&.{.{ .low = '0', .high = '9' }}),
+        'w' => try self.addMatchRanges(&.{
+            .{ .low = 'A', .high = 'Z' },
+            .{ .low = 'a', .high = 'z' },
+            .{ .low = '0', .high = '9' },
+            .{ .low = '_', .high = '_' },
+        }),
         else => |byte| try self.addMatchBytes(&.{byte}),
     }
 }
 
-fn addMatchRange(self: *Parser, low: u8, high: u8) !void {
+fn addMatchRanges(self: *Parser, ranges: []const Range) !void {
     const bounds = self.currentBounds();
     const state = try self.newState();
-    try bounds.current.newRange(self.alloc, state.id, low, high);
+    try bounds.current.newRanges(self.alloc, state.id, ranges);
     self.advanceState(state);
 }
 
