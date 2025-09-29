@@ -12,6 +12,14 @@ alloc: Alloc,
 statePairList: std.SegmentedList(Bounds, 8) = .{},
 states: std.SegmentedList(State, 0) = .{},
 
+parsingMode: union(enum) {
+    Normal,
+    CharacterGroup: struct {
+        bytes: *ByteMatchSet,
+        invert: bool = false,
+    },
+} = .Normal,
+
 anchorStart: bool = false,
 anchorEnd: bool = false,
 
@@ -27,6 +35,8 @@ const Range = struct {
     low: u8,
     high: u8,
 };
+
+const ByteMatchSet = std.bit_set.ArrayBitSet(usize, 256);
 
 const State = struct {
     id: ID,
@@ -53,7 +63,7 @@ const State = struct {
 
 pub const Transition = union(enum) {
     singleByte: struct { byte: u8, target: ID },
-    multiByte: struct { bytes: std.bit_set.ArrayBitSet(usize, 256), target: ID },
+    multiByte: struct { bytes: ByteMatchSet, target: ID },
     epsilon: ID,
 
     fn newEpsilon(target: ID) Transition {
@@ -88,7 +98,7 @@ pub const Transition = union(enum) {
         } else if (bytes.len == 1) {
             self.* = .{ .singleByte = .{ .byte = bytes[0], .target = target } };
         } else {
-            var bitSet = std.StaticBitSet(256).initEmpty();
+            var bitSet = ByteMatchSet.initEmpty();
             for (bytes) |b| {
                 bitSet.set(b);
             }
@@ -103,7 +113,7 @@ pub const Transition = union(enum) {
             return;
         }
 
-        var bitSet = std.bit_set.ArrayBitSet(usize, 256).initEmpty();
+        var bitSet = ByteMatchSet.initEmpty();
 
         for (ranges) |r| {
             std.debug.assert(r.low <= r.high);
@@ -113,6 +123,11 @@ pub const Transition = union(enum) {
             }, true);
         }
 
+        self.* = .{ .multiByte = .{ .bytes = bitSet, .target = target } };
+    }
+
+    fn setEmptyRange(self: *Transition, target: ID) void {
+        const bitSet = ByteMatchSet.initEmpty();
         self.* = .{ .multiByte = .{ .bytes = bitSet, .target = target } };
     }
 };
@@ -135,6 +150,10 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
         try p.advanceByte();
     }
 
+    if (p.parsingMode != .Normal or p.statePairList.count() != 1) {
+        return error.UnbalancedPattern;
+    }
+
     if (!p.anchorStart) {
         // If the pattern is not anchored at the start, add a repeated match-all transition
         // at the beginning to allow for any leading characters.
@@ -149,10 +168,6 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
         const state = p.states.uncheckedAt(@intCast(ENDING_ID));
         // Link to itself to match any trailing characters.
         try state.newRanges(p.alloc, ENDING_ID, &.{.{ .low = 0, .high = 255 }});
-    }
-
-    if (p.statePairList.count() != 1) {
-        return error.UnbalancedPattern;
     }
 
     const finalBounds = p.statePairList.pop().?;
@@ -176,8 +191,26 @@ pub fn parsePattern(alloc: Alloc, patternStr: []const u8) !Pattern {
 
 fn advanceByte(self: *Parser) !void {
     const byte = try self.reader.takeByte();
+    if (byte == '\\') {
+        return self.advanceEscaped();
+    }
+
+    switch (self.parsingMode) {
+        .CharacterGroup => |payload| {
+            if (byte != ']') {
+                try self.addMatchBytes(&.{byte});
+                return;
+            }
+            if (payload.invert) {
+                payload.bytes.toggleAll();
+            }
+            self.parsingMode = .Normal;
+            return;
+        },
+        .Normal => {}, // Continue below
+    }
+
     switch (byte) {
-        '\\' => try self.advanceEscaped(),
         '^' => {
             if (self.statePairList.at(0).current.id == STARTING_ID) {
                 self.anchorStart = true;
@@ -192,6 +225,22 @@ fn advanceByte(self: *Parser) !void {
                 return;
             } else {
                 return error.MisplacedAnchor;
+            }
+        },
+        '[' => {
+            const bounds = self.currentBounds();
+            const state = try self.newState();
+            const transition = try bounds.current.newTransition(self.alloc);
+            transition.setEmptyRange(state.id);
+            try self.advanceState(state);
+
+            const bitSet = &transition.multiByte.bytes;
+            const next_byte = self.reader.peekByte() catch ' ';
+            self.parsingMode = .{ .CharacterGroup = .{
+                .bytes = bitSet,
+            } };
+            if (next_byte == '^') {
+                self.parsingMode.CharacterGroup.invert = true;
             }
         },
         else => try self.addMatchBytes(&.{byte}),
@@ -213,17 +262,38 @@ fn advanceEscaped(self: *Parser) !void {
 }
 
 fn addMatchRanges(self: *Parser, ranges: []const Range) !void {
-    const bounds = self.currentBounds();
-    const state = try self.newState();
-    try bounds.current.newRanges(self.alloc, state.id, ranges);
-    self.advanceState(state);
+    switch (self.parsingMode) {
+        .CharacterGroup => |payload| {
+            for (ranges) |r| {
+                payload.bytes.setRangeValue(.{
+                    .start = @intCast(r.low),
+                    .end = @as(usize, @intCast(r.high)) + 1,
+                }, true);
+            }
+        },
+        .Normal => {
+            const bounds = self.currentBounds();
+            const state = try self.newState();
+            try bounds.current.newRanges(self.alloc, state.id, ranges);
+            try self.advanceState(state);
+        },
+    }
 }
 
 fn addMatchBytes(self: *Parser, bytes: []const u8) !void {
-    const bounds = self.currentBounds();
-    const state = try self.newState();
-    try bounds.current.newBytes(self.alloc, state.id, bytes);
-    self.advanceState(state);
+    switch (self.parsingMode) {
+        .CharacterGroup => |payload| {
+            for (bytes) |b| {
+                payload.bytes.set(b);
+            }
+        },
+        .Normal => {
+            const bounds = self.currentBounds();
+            const state = try self.newState();
+            try bounds.current.newBytes(self.alloc, state.id, bytes);
+            try self.advanceState(state);
+        },
+    }
 }
 
 fn repeatZeroOrMore(self: *Parser) !void {
@@ -250,7 +320,10 @@ fn currentBounds(self: *Parser) *Bounds {
     return self.statePairList.uncheckedAt(self.statePairList.count() - 1);
 }
 
-fn advanceState(self: *Parser, state: *State) void {
+fn advanceState(self: *Parser, state: *State) error{UnbalancedPattern}!void {
+    if (self.parsingMode != .Normal) {
+        return error.UnbalancedPattern;
+    }
     const bounds = self.currentBounds();
     bounds.previous = bounds.current;
     bounds.current = state;
@@ -268,7 +341,7 @@ fn popBounds(self: *Parser) !Bounds {
     const bounds = self.statePairList.pop() orelse return error.UnbalancedPattern;
     try bounds.current.newEpsilon(self.alloc, bounds.end.id);
     if (self.statePairList.count() > 0) {
-        self.advanceState(bounds.end);
+        try self.advanceState(bounds.end);
     }
     return bounds;
 }
@@ -343,6 +416,22 @@ test "anchored digit pattern" {
             Transition.newWithRange(2, '0', '9'),
         },
         &.{},
+        &.{Transition.newEpsilon(1)},
+    };
+
+    try std.testing.expectEqualDeep(expectedState, pattern.states);
+}
+
+test "character group pattern" {
+    const pattern = try parsePattern(std.testing.allocator, "[abc]");
+    defer pattern.deinit(std.testing.allocator);
+
+    const expectedState: []const []const Transition = &.{
+        &.{
+            Transition.newWithBytes(2, "abc"),
+            Transition.newWithRange(0, 0, 255),
+        },
+        &.{Transition.newWithRange(1, 0, 255)},
         &.{Transition.newEpsilon(1)},
     };
 

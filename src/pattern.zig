@@ -154,3 +154,15 @@ test "word pattern matches any word character" {
     try std.testing.expect(!pattern.matchStr("-"));
     try std.testing.expect(!pattern.matchStr("!"));
 }
+
+test "character group pattern matches any character in the group" {
+    const pattern = try parse(std.testing.allocator, "^[abc]$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("a"));
+    try std.testing.expect(pattern.matchStr("b"));
+    try std.testing.expect(pattern.matchStr("c"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr("ab"));
+    try std.testing.expect(!pattern.matchStr("d"));
+}
