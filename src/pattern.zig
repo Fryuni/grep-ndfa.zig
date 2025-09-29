@@ -166,3 +166,103 @@ test "character group pattern matches any character in the group" {
     try std.testing.expect(!pattern.matchStr("ab"));
     try std.testing.expect(!pattern.matchStr("d"));
 }
+
+test "negated character group pattern matches any character not in the group" {
+    const pattern = try parse(std.testing.allocator, "^[^abc]$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("d"));
+    try std.testing.expect(pattern.matchStr("x"));
+    try std.testing.expect(pattern.matchStr("0"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr("ab"));
+    try std.testing.expect(!pattern.matchStr("a"));
+    try std.testing.expect(!pattern.matchStr("b"));
+    try std.testing.expect(!pattern.matchStr("c"));
+}
+
+test "dot pattern matches any single character except newline" {
+    const pattern = try parse(std.testing.allocator, "^.$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("a"));
+    try std.testing.expect(pattern.matchStr("Z"));
+    try std.testing.expect(pattern.matchStr("0"));
+    try std.testing.expect(pattern.matchStr("_"));
+    try std.testing.expect(pattern.matchStr(" "));
+    try std.testing.expect(pattern.matchStr("-"));
+    try std.testing.expect(pattern.matchStr("!"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr("ab"));
+    try std.testing.expect(!pattern.matchStr("\n"));
+}
+
+test "star quantifier matches zero or more of the preceding element" {
+    const pattern = try parse(std.testing.allocator, "^a*b$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("b"));
+    try std.testing.expect(pattern.matchStr("ab"));
+    try std.testing.expect(pattern.matchStr("aaab"));
+    try std.testing.expect(!pattern.matchStr("a"));
+    try std.testing.expect(!pattern.matchStr("aabx"));
+    try std.testing.expect(!pattern.matchStr("xaaaab"));
+    try std.testing.expect(!pattern.matchStr("x"));
+    try std.testing.expect(!pattern.matchStr(""));
+}
+
+test "plus quantifier matches one or more of the preceding element" {
+    const pattern = try parse(std.testing.allocator, "^a+b$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("ab"));
+    try std.testing.expect(pattern.matchStr("aaab"));
+    try std.testing.expect(!pattern.matchStr("b"));
+    try std.testing.expect(!pattern.matchStr("a"));
+    try std.testing.expect(!pattern.matchStr("aabx"));
+    try std.testing.expect(!pattern.matchStr("xaaaab"));
+    try std.testing.expect(!pattern.matchStr("x"));
+    try std.testing.expect(!pattern.matchStr(""));
+}
+
+test "question mark quantifier matches zero or one of the preceding element" {
+    const pattern = try parse(std.testing.allocator, "^a?b$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("b"));
+    try std.testing.expect(pattern.matchStr("ab"));
+    try std.testing.expect(!pattern.matchStr("a"));
+    try std.testing.expect(!pattern.matchStr("aab"));
+    try std.testing.expect(!pattern.matchStr("aabx"));
+    try std.testing.expect(!pattern.matchStr("xaaaab"));
+    try std.testing.expect(!pattern.matchStr("x"));
+    try std.testing.expect(!pattern.matchStr(""));
+}
+
+test "repetition applies to groups" {
+    const pattern = try parse(std.testing.allocator, "^(ab)+$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("ab"));
+    try std.testing.expect(pattern.matchStr("abab"));
+    try std.testing.expect(pattern.matchStr("ababab"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr("a"));
+    try std.testing.expect(!pattern.matchStr("b"));
+    try std.testing.expect(!pattern.matchStr("aba"));
+    try std.testing.expect(!pattern.matchStr("abba"));
+}
+
+test "alternation matches one of the alternatives" {
+    const pattern = try parse(std.testing.allocator, "^(cat|dog|mouse)$");
+    defer pattern.deinit(std.testing.allocator);
+
+    try std.testing.expect(pattern.matchStr("cat"));
+    try std.testing.expect(pattern.matchStr("dog"));
+    try std.testing.expect(pattern.matchStr("mouse"));
+    try std.testing.expect(!pattern.matchStr(""));
+    try std.testing.expect(!pattern.matchStr("cats"));
+    try std.testing.expect(!pattern.matchStr("doggy"));
+    try std.testing.expect(!pattern.matchStr("mice"));
+    try std.testing.expect(!pattern.matchStr("elephant"));
+}
