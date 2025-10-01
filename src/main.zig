@@ -1,6 +1,8 @@
 const std = @import("std");
 const Pattern = @import("./pattern.zig");
 
+const logger = std.log.scoped(.main);
+
 const stdin = std.fs.File.stdin();
 const stdout = std.fs.File.stdout();
 
@@ -10,22 +12,22 @@ pub fn main() !void {
 
     for (0..args.len) |i| {
         args[i] = argsI.next() orelse {
-            std.debug.print("Expected at least three arguments\n", .{});
+            logger.debug("Expected at least three arguments\n", .{});
             std.process.exit(1);
         };
     }
 
     if (!std.mem.eql(u8, args[1], "-E")) {
-        std.debug.print("Expected first argument to be '-E'\n", .{});
+        logger.debug("Expected first argument to be '-E'\n", .{});
         std.process.exit(1);
     }
 
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer std.debug.print("Memory utilization: {}", .{gpa.deinit()});
+    defer logger.debug("Memory utilization: {}", .{gpa.deinit()});
     const alloc = gpa.allocator();
 
     var pattern = Pattern.parse(alloc, args[2]) catch |err| {
-        std.debug.print("Failed to parse pattern: {any}\n", .{err});
+        logger.debug("Failed to parse pattern: {any}\n", .{err});
         std.process.exit(1);
     };
     defer pattern.deinit(alloc);
@@ -48,7 +50,7 @@ pub fn main() !void {
             }
         };
 
-        if (pattern.testStr(line)) {
+        if (try pattern.testStrAlloc(alloc, line)) {
             foundSomething = true;
             try out.writeAll(line);
             try out.writeByte('\n');
@@ -64,6 +66,8 @@ pub fn main() !void {
     std.process.exit(0);
 }
 
-test "all tests in MyModule" {
+const Self = @This();
+
+test {
     std.testing.refAllDeclsRecursive(Pattern);
 }

@@ -30,13 +30,26 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
+    const test_filters: []const []const u8 = if (b.option(
+        []const u8,
+        "test-filter",
+        "Run only tests whose names contain this string",
+    )) |f| &.{f} else &.{"backreference"};
+
     const test_exe = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = .Debug,
+            .error_tracing = true,
+            .stack_check = true,
         }),
         .use_llvm = builtin.os.tag.isDarwin(),
+        .filters = test_filters,
+        .test_runner = .{
+            .mode = .simple,
+            .path = b.path("test_runner.zig"),
+        },
     });
 
     b.installArtifact(test_exe);
